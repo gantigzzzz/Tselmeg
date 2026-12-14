@@ -1,0 +1,2486 @@
+import { StrictMode } from "react";
+import { createRoot } from "react-dom/client";
+import "./index.css";
+import App from "./App";
+
+createRoot(document.getElementById("root")!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>
+);
+
+import { memo, useEffect, useRef } from "react";
+import type { SceneFactory, SceneInstance } from "../scenes/types";
+
+interface Props {
+  factory: SceneFactory;
+  className?: string;
+}
+
+/**
+ * Hosts one canvas animation:
+ *  - a single requestAnimationFrame loop (auto-paused by the browser in hidden tabs)
+ *  - DPR capped so big/retina screens never push too many pixels
+ *  - opaque canvas (alpha:false) which is faster to composite
+ *  - re-creates the scene only when the container really changes size
+ */
+function CanvasStage({ factory, className }: Props) {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const wrap = wrapRef.current!;
+    const canvas = canvasRef.current!;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return;
+
+    let inst: SceneInstance | null = null;
+    let raf = 0;
+    let last = performance.now();
+    let t = 0;
+    let cw = 0;
+    let ch = 0;
+    let resizeTimer = 0;
+
+    const setup = () => {
+      const w = Math.floor(wrap.clientWidth);
+      const h = Math.floor(wrap.clientHeight);
+      if (w < 2 || h < 2) return;
+      if (inst && w === cw && h === ch) return;
+      cw = w;
+      ch = h;
+
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+      while (dpr > 1 && w * h * dpr * dpr > 2_400_000) dpr = Math.max(1, dpr - 0.25);
+
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      t = 0;
+      inst = factory(ctx, w, h, dpr);
+    };
+
+    const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
+      last = now;
+      t += dt;
+      inst?.frame(t, dt);
+    };
+
+    setup();
+    last = performance.now();
+    raf = requestAnimationFrame(loop);
+
+    const ro = new ResizeObserver(() => {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(setup, 140);
+    });
+    ro.observe(wrap);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(resizeTimer);
+      ro.disconnect();
+      inst = null;
+    };
+  }, [factory]);
+
+  return (
+    <div ref={wrapRef} className={className ?? "absolute inset-0"}>
+      <canvas ref={canvasRef} className="h-full w-full" />
+    </div>
+  );
+}
+
+export default memo(CanvasStage);
+
+import { useEffect, useRef, useState } from "react";
+import { highlight } from "../lib/highlight";
+import { cn } from "../utils/cn";
+
+interface Props {
+  file: string;
+  code: string;
+  onDone: () => void;
+  className?: string;
+}
+
+/** A fake editor that "types" the code, then triggers the visual to run. */
+export default function CodeWindow({ file, code, onDone, className }: Props) {
+  const preRef = useRef<HTMLPreElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const skipRef = useRef(false);
+  const doneRef = useRef(onDone);
+  doneRef.current = onDone;
+  const [running, setRunning] = useState(false);
+
+  useEffect(() => {
+    const pre = preRef.current!;
+    const scroller = scrollRef.current!;
+    const cps = Math.max(110, code.length / 3.1); // ≈ 3 seconds of typing
+    let shown = -1;
+    let acc = 0;
+    let last = performance.now();
+    let raf = 0;
+    let timer = 0;
+    let finished = false;
+
+    const tick = (now: number) => {
+      acc += ((now - last) / 1000) * cps;
+      last = now;
+      const n = skipRef.current ? code.length : Math.min(code.length, Math.floor(acc));
+      if (n !== shown) {
+        shown = n;
+        pre.innerHTML = highlight(code.slice(0, n), n < code.length);
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+      if (n < code.length) {
+        raf = requestAnimationFrame(tick);
+      } else if (!finished) {
+        finished = true;
+        pre.innerHTML = highlight(code, false);
+        timer = window.setTimeout(() => {
+          setRunning(true);
+          doneRef.current();
+        }, 420);
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [code]);
+
+  return (
+    <div
+      onClick={() => (skipRef.current = true)}
+      className={cn(
+        "flex min-h-0 flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#100a1f] shadow-[0_0_60px_-24px_rgba(139,92,246,0.6)]",
+        className,
+      )}
+    >
+      <div className="flex shrink-0 items-center gap-3 border-b border-white/10 bg-white/[0.03] px-3.5 py-2.5">
+        <div className="flex gap-1.5">
+          <span className="h-2.5 w-2.5 rounded-full bg-[#ff5f57]" />
+          <span className="h-2.5 w-2.5 rounded-full bg-[#febc2e]" />
+          <span className="h-2.5 w-2.5 rounded-full bg-[#28c840]" />
+        </div>
+        <span className="font-mono text-xs text-white/55">{file}</span>
+        <span className="ml-auto font-mono text-[10px] uppercase tracking-widest text-white/25">
+          js
+        </span>
+      </div>
+
+      <div ref={scrollRef} className="thin-scroll min-h-0 flex-1 overflow-auto px-3.5 py-3">
+        <pre
+          ref={preRef}
+          className="code-pre font-mono text-[11.5px] leading-[1.65] text-white/85 sm:text-[12.5px] lg:text-[13px]"
+        />
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2 border-t border-white/10 bg-white/[0.03] px-3.5 py-2 font-mono text-[11px]">
+        {running ? (
+          <>
+            <span className="relative flex h-2 w-2">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-70" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
+            </span>
+            <span className="text-emerald-300">running {file}</span>
+          </>
+        ) : (
+          <>
+            <span className="h-2 w-2 rounded-full bg-amber-300" />
+            <span className="text-amber-200/90">typing… (tap to skip)</span>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+import CanvasStage from "./CanvasStage";
+import { createStarfield } from "../scenes/ambient";
+import { NAME } from "../config";
+import { cn } from "../utils/cn";
+
+const BOOT: { text: string; ok?: boolean }[] = [
+  { text: `$ npx create-gift --for "${NAME}"` },
+  { text: "planting flowers", ok: true },
+  { text: "stringing up the lights", ok: true },
+  { text: "counting heartbeats", ok: true },
+  { text: "wrapping everything in code", ok: true },
+];
+
+const STEP = 0.55;
+
+interface Props {
+  onOpen: () => void;
+  leaving: boolean;
+}
+
+export default function Intro({ onOpen, leaving }: Props) {
+  const titleAt = BOOT.length * STEP + 0.3;
+
+  return (
+    <div
+      className={cn("absolute inset-0 overflow-hidden bg-[#07031a]", leaving && "animate-fade-out")}
+    >
+      <CanvasStage factory={createStarfield} />
+
+      <div className="absolute inset-0 flex flex-col items-center justify-center gap-6 px-5 text-center">
+        <div className="w-full max-w-sm rounded-xl border border-white/10 bg-[#0e0820]/85 p-4 text-left font-mono text-[12px] leading-6 shadow-2xl sm:text-[13px]">
+          {BOOT.map((l, i) => (
+            <div
+              key={i}
+              className="animate-fade-up"
+              style={{ animationDelay: `${0.3 + i * STEP}s` }}
+            >
+              {l.ok ? (
+                <>
+                  <span className="text-emerald-400">✔</span>{" "}
+                  <span className="text-white/70">{l.text}</span>
+                  <span className="text-white/25"> ........ </span>
+                  <span className="text-emerald-300">done</span>
+                </>
+              ) : (
+                <span className="text-pink-300">{l.text}</span>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="animate-fade-up" style={{ animationDelay: `${titleAt}s` }}>
+          <div className="animate-heartbeat mb-1 text-4xl">💝</div>
+          <h1 className="text-glow font-script text-5xl font-bold leading-tight sm:text-7xl">
+            <span className="bg-gradient-to-r from-pink-300 via-fuchsia-200 to-amber-200 bg-clip-text text-transparent">
+              Hey {NAME}!
+            </span>
+          </h1>
+          <p className="mx-auto mt-2 max-w-xs text-sm text-white/65 sm:max-w-md sm:text-base">
+            I made something for you. No paper, no ribbon — just code.
+          </p>
+        </div>
+
+        <div className="animate-fade-up" style={{ animationDelay: `${titleAt + 0.7}s` }}>
+          <button
+            onClick={onOpen}
+            className="animate-pulse-glow rounded-full bg-gradient-to-r from-pink-500 via-fuchsia-500 to-violet-500 px-8 py-3.5 text-base font-semibold text-white shadow-lg shadow-pink-500/30 active:scale-95 sm:text-lg"
+          >
+            Open your gift 🎁
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+import { FROM, LETTER, NAME } from "../config";
+
+/** The final letter – lines fade in one after another (CSS only, zero JS cost). */
+export default function LetterCard() {
+  const base = 0.9;
+  const gap = 1.25;
+  return (
+    <div className="thin-scroll absolute inset-0 flex overflow-y-auto p-3 sm:p-6">
+      <div className="m-auto w-full max-w-2xl rounded-2xl border border-white/15 bg-[#150a29]/90 px-5 py-5 text-center shadow-[0_20px_80px_-20px_rgba(255,111,174,0.45)] sm:px-9 sm:py-6">
+        <div
+          className="animate-fade-up bg-gradient-to-r from-pink-300 via-fuchsia-300 to-amber-200 bg-clip-text font-script text-3xl font-bold text-transparent sm:text-5xl"
+          style={{ animationDelay: "0.15s" }}
+        >
+          Dear {NAME},
+        </div>
+
+        {LETTER.map((line, i) => (
+          <p
+            key={i}
+            className="animate-fade-up mt-2.5 font-hand text-[19px] font-medium leading-snug text-pink-50/95 sm:mt-3 sm:text-[24px]"
+            style={{ animationDelay: `${base + i * gap}s` }}
+          >
+            {line}
+          </p>
+        ))}
+
+        <div
+          className="animate-fade-up mt-4 flex items-center justify-center gap-2 font-script text-2xl text-pink-200 sm:mt-5 sm:text-3xl"
+          style={{ animationDelay: `${base + LETTER.length * gap + 0.2}s` }}
+        >
+          <span>With love, {FROM}</span>
+          <span className="animate-heartbeat inline-block text-pink-400">♥</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+import { useCallback, useState } from "react";
+import CanvasStage from "./CanvasStage";
+import CodeWindow from "./CodeWindow";
+import LetterCard from "./LetterCard";
+import type { SceneDef } from "../scenes";
+import { cn } from "../utils/cn";
+
+interface Props {
+  scene: SceneDef;
+  index: number;
+  total: number;
+  showCode: boolean;
+}
+
+export default function SceneView({ scene, index, total, showCode }: Props) {
+  const [running, setRunning] = useState(false);
+  const onDone = useCallback(() => setRunning(true), []);
+
+  return (
+    <section className="animate-fade-up flex h-full flex-col gap-3 p-3 sm:p-4 lg:flex-row lg:gap-4 lg:px-6 lg:py-4">
+      <CodeWindow
+        file={scene.file}
+        code={scene.code}
+        onDone={onDone}
+        className={cn(
+          "order-2 shrink-0 lg:order-1 lg:h-auto lg:w-[min(36%,460px)]",
+          scene.kind === "letter" ? "h-[24%]" : "h-[34%]",
+          !showCode && "hidden",
+        )}
+      />
+
+      <div className="relative order-1 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/10 bg-[#0a0612] shadow-[0_0_70px_-25px_rgba(255,111,174,0.45)] lg:order-2">
+        <div className="relative min-h-0 flex-1">
+          {running ? (
+            <>
+              <CanvasStage factory={scene.factory} />
+              {scene.kind === "letter" && <LetterCard />}
+            </>
+          ) : (
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-[radial-gradient(ellipse_at_center,#1d0e36_0%,#0a0612_70%)]">
+              <div className="flex gap-1.5">
+                {[0, 1, 2].map((i) => (
+                  <span
+                    key={i}
+                    className="h-2 w-2 animate-bounce rounded-full bg-pink-400/80"
+                    style={{ animationDelay: `${i * 0.15}s` }}
+                  />
+                ))}
+              </div>
+              <p className="font-mono text-xs text-white/40">// waiting for the code…</p>
+            </div>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center justify-between gap-3 border-t border-white/10 bg-[#0d0719] px-4 py-2.5">
+          <p className="font-script text-lg leading-tight text-pink-100 sm:text-2xl">
+            {scene.caption}
+          </p>
+          <span className="hidden shrink-0 font-mono text-[11px] text-white/30 sm:block">
+            {String(index + 1).padStart(2, "0")} / {String(total).padStart(2, "0")}
+          </span>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/**
+ * Tiny generative "music box" built with the Web Audio API.
+ * No audio files needed – a soft Am–F–C–G lullaby that loops forever.
+ */
+
+let ac: AudioContext | null = null;
+let master: GainNode | null = null;
+let timer = 0;
+let playing = false;
+let nextTime = 0;
+let step = 0;
+let listening = false;
+
+const STEP = 0.36; // seconds per eighth-note
+const midi = (n: number) => 440 * Math.pow(2, (n - 69) / 12);
+
+const CHORDS = [
+  [57, 60, 64, 69], // Am
+  [53, 57, 60, 65], // F
+  [48, 55, 60, 64], // C
+  [55, 59, 62, 67], // G
+];
+const ARP = [0, 1, 2, 3, 2, 1, 2, 1];
+const MELODY = [
+  [76, 0, 0, 72, 0, 0, 74, 0],
+  [77, 0, 0, 74, 0, 0, 72, 0],
+  [76, 0, 79, 0, 0, 76, 0, 0],
+  [74, 0, 0, 71, 0, 74, 0, 0],
+];
+
+function pluck(freq: number, time: number, vol: number, dur: number) {
+  if (!ac || !master) return;
+  const g = ac.createGain();
+  g.gain.setValueAtTime(0.0001, time);
+  g.gain.exponentialRampToValueAtTime(vol, time + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
+  g.connect(master);
+
+  const o = ac.createOscillator();
+  o.type = "sine";
+  o.frequency.value = freq;
+  o.connect(g);
+  o.start(time);
+  o.stop(time + dur + 0.05);
+
+  // bright "tine" overtone for the music-box feel
+  const o2 = ac.createOscillator();
+  const g2 = ac.createGain();
+  o2.type = "triangle";
+  o2.frequency.value = freq * 3;
+  g2.gain.value = 0.18;
+  o2.connect(g2);
+  g2.connect(g);
+  o2.start(time);
+  o2.stop(time + dur * 0.5);
+}
+
+function schedule() {
+  if (!ac) return;
+  while (nextTime < ac.currentTime + 0.35) {
+    const bar = Math.floor(step / 8) % CHORDS.length;
+    const i = step % 8;
+    const chord = CHORDS[bar];
+    pluck(midi(chord[ARP[i]]), nextTime, 0.16, 1.6);
+    if (i === 0) pluck(midi(chord[0] - 12), nextTime, 0.14, 2.6);
+    const m = MELODY[bar][i];
+    if (m) pluck(midi(m), nextTime, 0.11, 2.2);
+    nextTime += STEP;
+    step++;
+  }
+}
+
+function onVisibility() {
+  if (!ac) return;
+  if (document.hidden) void ac.suspend();
+  else if (playing) void ac.resume();
+}
+
+export function startMusic() {
+  if (playing) return;
+  const Ctor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctor) return;
+
+  if (!ac) {
+    ac = new Ctor();
+    master = ac.createGain();
+    master.gain.value = 0;
+
+    const delay = ac.createDelay(1);
+    delay.delayTime.value = STEP * 1.5;
+    const fb = ac.createGain();
+    fb.gain.value = 0.34;
+    const lp = ac.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 2200;
+
+    master.connect(ac.destination);
+    master.connect(delay);
+    delay.connect(lp);
+    lp.connect(fb);
+    fb.connect(delay);
+    lp.connect(ac.destination);
+  }
+  if (!listening) {
+    document.addEventListener("visibilitychange", onVisibility);
+    listening = true;
+  }
+
+  void ac.resume();
+  playing = true;
+  const now = ac.currentTime;
+  master!.gain.cancelScheduledValues(now);
+  master!.gain.setValueAtTime(master!.gain.value, now);
+  master!.gain.linearRampToValueAtTime(0.9, now + 1.2);
+  nextTime = now + 0.1;
+  step = 0;
+  window.clearInterval(timer);
+  timer = window.setInterval(schedule, 90);
+}
+
+export function stopMusic() {
+  if (!playing || !ac || !master) return;
+  playing = false;
+  window.clearInterval(timer);
+  const now = ac.currentTime;
+  master.gain.cancelScheduledValues(now);
+  master.gain.setValueAtTime(master.gain.value, now);
+  master.gain.linearRampToValueAtTime(0, now + 0.4);
+}
+
+export const isPlaying = () => playing;
+
+const KEYWORDS = new Set([
+  "const",
+  "let",
+  "var",
+  "for",
+  "if",
+  "else",
+  "while",
+  "function",
+  "return",
+  "new",
+  "of",
+  "class",
+  "true",
+  "false",
+  "null",
+  "await",
+  "async",
+  "import",
+  "from",
+]);
+
+const TOKEN =
+  /(\/\/[^\n]*)|("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_$][\w$]*)|([{}()[\];,.=+\-*/<>%!&|?:])/g;
+
+const esc = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** Tiny JS-ish syntax highlighter. Returns one <span class="code-line"> per line. */
+export function highlight(src: string, caret = true): string {
+  let out = "";
+  let last = 0;
+  let m: RegExpExecArray | null;
+  TOKEN.lastIndex = 0;
+  while ((m = TOKEN.exec(src))) {
+    if (m.index > last) out += esc(src.slice(last, m.index));
+    const tok = m[0];
+    let cls = "";
+    if (m[1]) cls = "tk-c";
+    else if (m[2]) cls = "tk-s";
+    else if (m[3]) cls = "tk-n";
+    else if (m[4]) {
+      if (KEYWORDS.has(tok)) cls = "tk-k";
+      else if (src[TOKEN.lastIndex] === "(") cls = "tk-f";
+      else if (src[m.index - 1] === ".") cls = "tk-v";
+      else if (/^[A-Z]/.test(tok)) cls = "tk-t";
+    } else cls = "tk-p";
+    out += cls ? `<span class="${cls}">${esc(tok)}</span>` : esc(tok);
+    last = TOKEN.lastIndex;
+  }
+  out += esc(src.slice(last));
+
+  const lines = out.split("\n");
+  const lastIdx = lines.length - 1;
+  return lines
+    .map(
+      (l, i) =>
+        `<span class="code-line">${l}${caret && i === lastIdx ? '<span class="caret"></span>' : ""}</span>`,
+    )
+    .join("");
+}
+
+export const TAU = Math.PI * 2;
+export const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5)); // ≈ 137.508°
+
+export const clamp = (v: number, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+export const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+export const rand = (a: number, b: number) => a + Math.random() * (b - a);
+
+export const easeOutCubic = (x: number) => 1 - Math.pow(1 - x, 3);
+export const easeInOutCubic = (x: number) =>
+  x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+export const easeOutBack = (x: number) => {
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+};
+
+/** Small deterministic RNG so layouts look identical after a resize. */
+export function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+import { GOLDEN_ANGLE, TAU } from "./math";
+
+/**
+ * Sprites are drawn ONCE into off-screen canvases, then stamped with
+ * drawImage every frame. That is what keeps the animations buttery smooth.
+ */
+
+export interface Sprite {
+  cv: HTMLCanvasElement;
+  /** origin (where the petal attaches) inside the sprite */
+  ox: number;
+  oy: number;
+  /** natural length of the petal inside the sprite */
+  len: number;
+}
+
+function makeCanvas(w: number, h: number) {
+  const cv = document.createElement("canvas");
+  cv.width = Math.ceil(w);
+  cv.height = Math.ceil(h);
+  const g = cv.getContext("2d")!;
+  return { cv, g };
+}
+
+/** A rounded petal / leaf pointing along +x, base at the origin. */
+export function petalSprite(c0: string, c1: string, c2: string, L = 220): Sprite {
+  const H = L * 0.8;
+  const pad = 6;
+  const { cv, g } = makeCanvas(L + pad * 2, H + pad * 2);
+  const ox = pad;
+  const oy = cv.height / 2;
+  g.translate(ox, oy);
+
+  const grad = g.createLinearGradient(0, 0, L, 0);
+  grad.addColorStop(0, c0);
+  grad.addColorStop(0.55, c1);
+  grad.addColorStop(1, c2);
+
+  g.beginPath();
+  g.moveTo(0, 0);
+  g.bezierCurveTo(L * 0.15, -H * 0.7, L * 0.78, -H * 0.62, L * 0.96, -H * 0.14);
+  g.quadraticCurveTo(L * 1.04, 0, L * 0.96, H * 0.14);
+  g.bezierCurveTo(L * 0.78, H * 0.62, L * 0.15, H * 0.7, 0, 0);
+  g.closePath();
+  g.fillStyle = grad;
+  g.fill();
+  g.lineWidth = 2;
+  g.strokeStyle = "rgba(255,255,255,0.35)";
+  g.stroke();
+
+  // soft vein
+  g.beginPath();
+  g.moveTo(L * 0.06, 0);
+  g.quadraticCurveTo(L * 0.5, 0, L * 0.84, 0);
+  g.lineWidth = 1.6;
+  g.strokeStyle = "rgba(255,255,255,0.25)";
+  g.stroke();
+
+  return { cv, ox, oy, len: L };
+}
+
+/** Soft radial glow. `rgb` = "255,120,180" */
+export function glowSprite(rgb: string, size = 96): HTMLCanvasElement {
+  const { cv, g } = makeCanvas(size, size);
+  const r = size / 2;
+  const grad = g.createRadialGradient(r, r, 0, r, r, r);
+  grad.addColorStop(0, "rgba(255,255,255,1)");
+  grad.addColorStop(0.14, `rgba(${rgb},0.95)`);
+  grad.addColorStop(0.42, `rgba(${rgb},0.28)`);
+  grad.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = grad;
+  g.fillRect(0, 0, size, size);
+  return cv;
+}
+
+/** Plain soft blob (no white core) – used for ambient light. */
+export function blobSprite(rgb: string, size = 128): HTMLCanvasElement {
+  const { cv, g } = makeCanvas(size, size);
+  const r = size / 2;
+  const grad = g.createRadialGradient(r, r, 0, r, r, r);
+  grad.addColorStop(0, `rgba(${rgb},0.9)`);
+  grad.addColorStop(0.5, `rgba(${rgb},0.25)`);
+  grad.addColorStop(1, `rgba(${rgb},0)`);
+  g.fillStyle = grad;
+  g.fillRect(0, 0, size, size);
+  return cv;
+}
+
+/** Golden flower centre made of phyllotaxis seeds. */
+export function centerSprite(size = 128): HTMLCanvasElement {
+  const { cv, g } = makeCanvas(size, size);
+  const c = size / 2;
+  const disc = g.createRadialGradient(c, c, 0, c, c, c * 0.95);
+  disc.addColorStop(0, "#fff0a8");
+  disc.addColorStop(0.55, "#ffc533");
+  disc.addColorStop(1, "#c2680c");
+  g.fillStyle = disc;
+  g.beginPath();
+  g.arc(c, c, c * 0.95, 0, TAU);
+  g.fill();
+
+  const n = 70;
+  const k = (c * 0.86) / Math.sqrt(n);
+  for (let i = 1; i < n; i++) {
+    const a = i * GOLDEN_ANGLE;
+    const r = k * Math.sqrt(i);
+    const x = c + Math.cos(a) * r;
+    const y = c + Math.sin(a) * r;
+    g.fillStyle = "rgba(120,53,15,0.55)";
+    g.beginPath();
+    g.arc(x, y, size * 0.022, 0, TAU);
+    g.fill();
+    g.fillStyle = "rgba(255,244,190,0.7)";
+    g.beginPath();
+    g.arc(x - size * 0.006, y - size * 0.006, size * 0.01, 0, TAU);
+    g.fill();
+  }
+  return cv;
+}
+
+/** A little glossy heart. */
+export function heartSprite(c0: string, c1: string, size = 64): HTMLCanvasElement {
+  const { cv, g } = makeCanvas(size, size);
+  const u = size / 38;
+  g.beginPath();
+  for (let a = 0; a <= TAU + 0.05; a += 0.06) {
+    const x = 16 * Math.pow(Math.sin(a), 3);
+    const y = -(13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a));
+    const px = size / 2 + x * u;
+    const py = size / 2 + (y + 2.5) * u;
+    if (a === 0) g.moveTo(px, py);
+    else g.lineTo(px, py);
+  }
+  g.closePath();
+  const grad = g.createLinearGradient(0, 0, size, size);
+  grad.addColorStop(0, c0);
+  grad.addColorStop(1, c1);
+  g.fillStyle = grad;
+  g.fill();
+  g.fillStyle = "rgba(255,255,255,0.35)";
+  g.beginPath();
+  g.ellipse(size * 0.34, size * 0.34, size * 0.1, size * 0.06, -0.7, 0, TAU);
+  g.fill();
+  return cv;
+}
+
+export interface Star {
+  x: number;
+  y: number;
+  r: number;
+  ph: number;
+  sp: number;
+}
+
+export function makeStars(
+  n: number,
+  w: number,
+  maxY: number,
+  rnd: () => number = Math.random,
+): Star[] {
+  const stars: Star[] = [];
+  for (let i = 0; i < n; i++) {
+    stars.push({
+      x: rnd() * w,
+      y: rnd() * maxY,
+      r: 0.6 + rnd() * 1.5,
+      ph: rnd() * 6.28,
+      sp: 0.6 + rnd() * 2.2,
+    });
+  }
+  return stars;
+}
+
+/** One fillStyle, N tiny rects – extremely cheap. */
+export function drawStars(
+  ctx: CanvasRenderingContext2D,
+  stars: Star[],
+  t: number,
+  fade = 1,
+) {
+  ctx.fillStyle = "#fff";
+  for (let i = 0; i < stars.length; i++) {
+    const s = stars[i];
+    ctx.globalAlpha = (0.25 + 0.75 * (0.5 + 0.5 * Math.sin(t * s.sp + s.ph))) * fade;
+    ctx.fillRect(s.x, s.y, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+}
+
+import type { SceneFactory } from "./types";
+import { TAU, mulberry32 } from "../lib/math";
+import { blobSprite, heartSprite, petalSprite } from "../lib/sprites";
+import { drawStars, makeStars } from "../lib/stars";
+
+function background(ctx: CanvasRenderingContext2D, w: number, h: number) {
+  const sky = ctx.createLinearGradient(0, 0, 0, h);
+  sky.addColorStop(0, "#07031a");
+  sky.addColorStop(0.55, "#1b0b39");
+  sky.addColorStop(1, "#3d1050");
+  const pink = blobSprite("255,90,170", 128);
+  const violet = blobSprite("130,90,255", 128);
+  const m = Math.max(w, h);
+  return () => {
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalAlpha = 0.35;
+    ctx.drawImage(pink, -m * 0.1, h - m * 0.45, m * 0.9, m * 0.9);
+    ctx.globalAlpha = 0.3;
+    ctx.drawImage(violet, w - m * 0.7, -m * 0.3, m * 0.9, m * 0.9);
+    ctx.globalAlpha = 1;
+  };
+}
+
+/** Intro backdrop: twinkling stars + an occasional shooting star. */
+export const createStarfield: SceneFactory = (ctx, w, h) => {
+  const rnd = mulberry32(3);
+  const paint = background(ctx, w, h);
+  const stars = makeStars(Math.round(Math.min(200, (w * h) / 5000)), w, h, rnd);
+  let shoot: { x: number; y: number; vx: number; vy: number; life: number } | null = null;
+  let next = 1.2;
+
+  return {
+    frame(t, dt) {
+      paint();
+      drawStars(ctx, stars, t);
+
+      if (!shoot && t > next) {
+        const a = 0.45 + Math.random() * 0.35;
+        const v = Math.max(w, h) * 0.9;
+        shoot = {
+          x: w * (0.1 + Math.random() * 0.6),
+          y: h * Math.random() * 0.35,
+          vx: Math.cos(a) * v,
+          vy: Math.sin(a) * v,
+          life: 1,
+        };
+      }
+      if (shoot) {
+        shoot.x += shoot.vx * dt;
+        shoot.y += shoot.vy * dt;
+        shoot.life -= dt * 0.9;
+        if (shoot.life <= 0) {
+          shoot = null;
+          next = t + 2.5 + Math.random() * 3;
+        } else {
+          ctx.fillStyle = "#fff";
+          for (let k = 0; k < 10; k++) {
+            ctx.globalAlpha = (1 - k / 10) * Math.min(1, shoot.life * 2);
+            const r = 2.2 * (1 - k / 12);
+            ctx.beginPath();
+            ctx.arc(shoot.x - shoot.vx * k * 0.011, shoot.y - shoot.vy * k * 0.011, r, 0, TAU);
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1;
+        }
+      }
+    },
+  };
+};
+
+/** Letter backdrop: night sky, falling petals and floating hearts. */
+export const createPetalRain: SceneFactory = (ctx, w, h) => {
+  const rnd = mulberry32(9);
+  const paint = background(ctx, w, h);
+  const stars = makeStars(Math.round(Math.min(120, (w * h) / 6000)), w, h, rnd);
+  const petals = [
+    petalSprite("#d6176b", "#ff6fae", "#ffd3e8", 120),
+    petalSprite("#b08cff", "#d9c6ff", "#ffffff", 120),
+    petalSprite("#ee86b8", "#ffcfe5", "#ffffff", 120),
+  ];
+  const hearts = [heartSprite("#ff7aa2", "#ff2e63", 48), heartSprite("#ffc7da", "#ff6fae", 48)];
+  const s = Math.min(w, h);
+
+  const fall = Array.from({ length: 26 }, () => ({
+    x: rnd() * w,
+    y: rnd() * h,
+    vy: (18 + rnd() * 32) * (s / 520 + 0.4),
+    sway: 14 + rnd() * 30,
+    ph: rnd() * TAU,
+    rot: rnd() * TAU,
+    rv: (rnd() - 0.5) * 1.6,
+    len: 14 + rnd() * 18,
+    spr: Math.floor(rnd() * petals.length),
+  }));
+  const floaters = Array.from({ length: 14 }, () => ({
+    x: rnd() * w,
+    y: rnd() * h,
+    vy: 14 + rnd() * 26,
+    size: 12 + rnd() * 20,
+    ph: rnd() * TAU,
+    spr: Math.floor(rnd() * hearts.length),
+  }));
+
+  return {
+    frame(t, dt) {
+      paint();
+      drawStars(ctx, stars, t, 0.8);
+
+      for (const p of fall) {
+        p.y += p.vy * dt;
+        p.rot += p.rv * dt;
+        if (p.y > h + 24) {
+          p.y = -24;
+          p.x = rnd() * w;
+        }
+        const x = p.x + Math.sin(t * 0.8 + p.ph) * p.sway;
+        const sp = petals[p.spr];
+        const sc = p.len / sp.len;
+        ctx.save();
+        ctx.translate(x, p.y);
+        ctx.rotate(p.rot);
+        ctx.scale(sc, sc * (0.35 + 0.65 * Math.abs(Math.cos(t * 1.2 + p.ph))));
+        ctx.drawImage(sp.cv, -sp.ox, -sp.oy);
+        ctx.restore();
+      }
+
+      for (const f of floaters) {
+        f.y -= f.vy * dt;
+        if (f.y < -40) {
+          f.y = h + 40;
+          f.x = rnd() * w;
+        }
+        const x = f.x + Math.sin(t * 0.7 + f.ph) * 16;
+        const edge = Math.min(1, Math.max(0, Math.min(f.y, h - f.y) / 80));
+        ctx.globalAlpha = 0.65 * edge;
+        ctx.drawImage(hearts[f.spr], x - f.size / 2, f.y - f.size / 2, f.size, f.size);
+      }
+      ctx.globalAlpha = 1;
+    },
+  };
+};
+
+import type { SceneFactory } from "./types";
+import { TAU, clamp, easeOutBack, easeOutCubic, mulberry32 } from "../lib/math";
+import { centerSprite, glowSprite, petalSprite } from "../lib/sprites";
+import { drawStars, makeStars } from "../lib/stars";
+
+const PALETTES = [
+  { base: "#d6176b", mid: "#ff6fae", tip: "#ffd3e8" }, // pink
+  { base: "#b8123f", mid: "#ff5577", tip: "#ffc4d0" }, // rose
+  { base: "#6d28d9", mid: "#b08cff", tip: "#ecdfff" }, // lavender
+  { base: "#e4501f", mid: "#ff9a68", tip: "#ffe4cf" }, // peach
+  { base: "#ee86b8", mid: "#ffcfe5", tip: "#ffffff" }, // blush
+];
+
+// dx = horizontal offset (× s), top = head height above the bottom (× h), r = size
+const SPEC = [
+  { dx: 0.0, top: 0.66, r: 1.0, pal: 0 },
+  { dx: -0.24, top: 0.56, r: 0.9, pal: 2 },
+  { dx: 0.24, top: 0.58, r: 0.92, pal: 3 },
+  { dx: -0.44, top: 0.4, r: 0.78, pal: 1 },
+  { dx: 0.44, top: 0.42, r: 0.8, pal: 4 },
+  { dx: -0.14, top: 0.36, r: 0.6, pal: 4 },
+  { dx: 0.15, top: 0.4, r: 0.64, pal: 1 },
+];
+
+const LAYERS = [
+  { n: 9, len: 1.0, wid: 1.0, spr: 0 },
+  { n: 7, len: 0.74, wid: 0.95, spr: 1 },
+  { n: 5, len: 0.5, wid: 0.9, spr: 1 },
+];
+
+export const createFlowers: SceneFactory = (ctx, w, h) => {
+  const rnd = mulberry32(11);
+  const s = Math.min(w * 0.82, h * 1.05);
+  const baseX = w / 2;
+  const baseY = h * 1.04;
+
+  const outer = PALETTES.map((p) => petalSprite(p.base, p.mid, p.tip));
+  const inner = PALETTES.map((p) => petalSprite("#7a0b3c", p.base, p.mid));
+  const leaf = petalSprite("#0f5132", "#1f9d5a", "#8be8a8", 180);
+  const center = centerSprite(128);
+  const headGlow = glowSprite("255,120,180", 128);
+  const pollenGlow = glowSprite("255,225,160", 32);
+
+  const flowers = SPEC.map((sp, i) => {
+    const hx = baseX + sp.dx * s;
+    const hy = h * (1 - sp.top);
+    return {
+      hx,
+      hy,
+      R: 0.17 * s * sp.r,
+      cx: baseX + sp.dx * s * 0.16,
+      cy: baseY - (baseY - hy) * 0.56,
+      delay: 0.2 + i * 0.3,
+      phase: rnd() * TAU,
+      tilt: (rnd() - 0.5) * 0.6,
+      rot: rnd() * TAU,
+      pal: sp.pal,
+      side: i % 2 === 0 ? 1 : -1,
+    };
+  });
+  // draw the ones lower on screen last so they sit in front
+  const order = [...flowers].sort((a, b) => a.hy - b.hy);
+
+  const stars = makeStars(Math.round((w * h) / 9000), w, h * 0.7, rnd);
+
+  const sky = ctx.createLinearGradient(0, 0, 0, h);
+  sky.addColorStop(0, "#110826");
+  sky.addColorStop(0.55, "#2a1247");
+  sky.addColorStop(1, "#5a1f5b");
+  const aura = ctx.createRadialGradient(w / 2, h * 0.5, 0, w / 2, h * 0.5, s * 0.8);
+  aura.addColorStop(0, "rgba(255,111,174,0.28)");
+  aura.addColorStop(1, "rgba(255,111,174,0)");
+
+  // floating pollen
+  const pollen = Array.from({ length: 38 }, () => ({
+    x: rnd() * w,
+    y: rnd() * h,
+    vy: 8 + rnd() * 18,
+    r: 5 + rnd() * 9,
+    ph: rnd() * TAU,
+  }));
+
+  // falling petals
+  const fall = Array.from({ length: 16 }, () => ({
+    x: rnd() * w,
+    y: -rnd() * h,
+    vy: (14 + rnd() * 22) * (s / 520),
+    sway: 14 + rnd() * 26,
+    ph: rnd() * TAU,
+    rot: rnd() * TAU,
+    rv: (rnd() - 0.5) * 2,
+    len: s * (0.03 + rnd() * 0.03),
+    pal: Math.floor(rnd() * PALETTES.length),
+  }));
+
+  const stemWidth = Math.max(2.2, s * 0.011);
+
+  return {
+    frame(t, dt) {
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = aura;
+      ctx.fillRect(0, 0, w, h);
+      drawStars(ctx, stars, t);
+
+      // pollen
+      for (const p of pollen) {
+        p.y -= p.vy * dt;
+        if (p.y < -10) {
+          p.y = h + 10;
+          p.x = rnd() * w;
+        }
+        const x = p.x + Math.sin(t * 0.6 + p.ph) * 14;
+        ctx.globalAlpha = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(t * 1.7 + p.ph));
+        ctx.drawImage(pollenGlow, x - p.r / 2, p.y - p.r / 2, p.r, p.r);
+      }
+      ctx.globalAlpha = 1;
+
+      // ---- stems + leaves ----
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (const f of flowers) {
+        const g = easeOutCubic(clamp((t - f.delay) / 1.7));
+        if (g <= 0) continue;
+        const sway = Math.sin(t * 0.8 + f.phase) * s * 0.01 * g;
+        const hx = f.hx + sway;
+        const c1x = f.cx + sway * 0.5;
+
+        ctx.beginPath();
+        ctx.moveTo(baseX, baseY);
+        const seg = 22;
+        for (let k = 1; k <= seg; k++) {
+          const u = (g * k) / seg;
+          const iu = 1 - u;
+          ctx.lineTo(
+            iu * iu * baseX + 2 * iu * u * c1x + u * u * hx,
+            iu * iu * baseY + 2 * iu * u * f.cy + u * u * f.hy,
+          );
+        }
+        ctx.lineWidth = stemWidth * (0.7 + 0.3 * (f.R / (0.17 * s)));
+        ctx.strokeStyle = "#2a9d62";
+        ctx.stroke();
+
+        // leaves
+        for (let li = 0; li < 2; li++) {
+          const u = li === 0 ? 0.4 : 0.62;
+          const lg = easeOutBack(clamp((g - u) / 0.35));
+          if (lg <= 0) continue;
+          const iu = 1 - u;
+          const px = iu * iu * baseX + 2 * iu * u * c1x + u * u * hx;
+          const py = iu * iu * baseY + 2 * iu * u * f.cy + u * u * f.hy;
+          const dx = 2 * iu * (c1x - baseX) + 2 * u * (hx - c1x);
+          const dy = 2 * iu * (f.cy - baseY) + 2 * u * (f.hy - f.cy);
+          const ang = Math.atan2(dy, dx) + (li === 0 ? f.side : -f.side) * 0.95;
+          const sc = ((f.R * 0.95) / leaf.len) * lg;
+          ctx.save();
+          ctx.translate(px, py);
+          ctx.rotate(ang);
+          ctx.scale(sc, sc * 0.85);
+          ctx.drawImage(leaf.cv, -leaf.ox, -leaf.oy);
+          ctx.restore();
+        }
+      }
+
+      // ---- heads ----
+      for (const f of order) {
+        const g = clamp((t - f.delay) / 1.7);
+        if (g < 0.93) continue;
+        const bt = clamp((t - f.delay - 1.45) / 1.9);
+        const bloom = 0.1 + 0.9 * easeOutBack(bt);
+        const sway = Math.sin(t * 0.8 + f.phase) * s * 0.01;
+        const x = f.hx + sway;
+        const y = f.hy;
+
+        // halo
+        ctx.globalAlpha = 0.55 * bt;
+        const gs = f.R * 3.4 * bloom;
+        ctx.drawImage(headGlow, x - gs / 2, y - gs / 2, gs, gs);
+        ctx.globalAlpha = 1;
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(f.tilt + Math.sin(t * 0.5 + f.phase) * 0.04);
+        ctx.scale(1, 0.86);
+        const spin = f.rot + t * 0.04;
+        for (let li = 0; li < LAYERS.length; li++) {
+          const L = LAYERS[li];
+          const sp = L.spr === 0 ? outer[f.pal] : inner[f.pal];
+          const sx = (f.R * L.len * bloom) / sp.len;
+          const sy = sx * L.wid * (0.8 + 0.2 * bt);
+          const off = spin + li * (Math.PI / L.n) + li * 0.35;
+          for (let k = 0; k < L.n; k++) {
+            ctx.save();
+            ctx.rotate(off + (k * TAU) / L.n);
+            ctx.scale(sx, sy);
+            ctx.drawImage(sp.cv, -sp.ox, -sp.oy);
+            ctx.restore();
+          }
+        }
+        const cs = f.R * 0.62 * (0.55 + 0.45 * bt) * bloom;
+        ctx.rotate(t * 0.15);
+        ctx.drawImage(center, -cs / 2, -cs / 2, cs, cs);
+        ctx.restore();
+      }
+
+      // ---- falling petals (fade in after the bloom) ----
+      const fa = clamp((t - 3.6) / 1.6);
+      if (fa > 0) {
+        ctx.globalAlpha = fa * 0.9;
+        for (const p of fall) {
+          p.y += p.vy * dt;
+          p.rot += p.rv * dt;
+          if (p.y > h + 20) {
+            p.y = -20;
+            p.x = rnd() * w;
+          }
+          const x = p.x + Math.sin(t * 0.9 + p.ph) * p.sway;
+          const sp = outer[p.pal];
+          const sc = p.len / sp.len;
+          ctx.save();
+          ctx.translate(x, p.y);
+          ctx.rotate(p.rot);
+          ctx.scale(sc, sc * (0.35 + 0.65 * Math.abs(Math.cos(t * 1.3 + p.ph))));
+          ctx.drawImage(sp.cv, -sp.ox, -sp.oy);
+          ctx.restore();
+        }
+        ctx.globalAlpha = 1;
+      }
+    },
+  };
+};
+
+import type { SceneFactory } from "./types";
+import { TAU, clamp } from "../lib/math";
+import { NAME } from "../config";
+
+const COLORS = ["#ff2e63", "#ff4f7f", "#ff7aa2", "#ff9fbd", "#ffc7da", "#ffffff"];
+const SHARE = [0.2, 0.18, 0.2, 0.18, 0.14, 0.1];
+
+/** Rasterise text off-screen and return the pixel positions that are "ink". */
+function sampleText(text: string, w: number, h: number, step: number) {
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const g = c.getContext("2d", { willReadFrequently: true })!;
+  const font = (px: number) => `700 ${px}px "Dancing Script", "Brush Script MT", cursive`;
+  g.font = font(100);
+  const base = g.measureText(text).width || 300;
+  const px = Math.min((100 * w * 0.8) / base, h * 0.34);
+  g.font = font(px);
+  g.textAlign = "center";
+  g.textBaseline = "alphabetic";
+  g.fillStyle = "#fff";
+  g.lineWidth = px * 0.035;
+  g.strokeStyle = "#fff";
+  const m = g.measureText(text);
+  const y = h / 2 + (m.actualBoundingBoxAscent - m.actualBoundingBoxDescent) / 2;
+  g.fillText(text, w / 2, y);
+  g.strokeText(text, w / 2, y);
+
+  const data = g.getImageData(0, 0, w, h).data;
+  const pts: number[] = [];
+  for (let yy = 0; yy < h; yy += step) {
+    for (let xx = 0; xx < w; xx += step) {
+      if (data[(yy * w + xx) * 4 + 3] > 140) pts.push(xx, yy);
+    }
+  }
+  return pts;
+}
+
+export const createHeart: SceneFactory = (ctx, w, h) => {
+  const N = w * h > 420000 ? 2800 : 2300;
+  const cx = w / 2;
+  const unit = (Math.min(w, h) * 0.74) / 32;
+  const cy = h / 2 - 2.5 * unit;
+  const sz = clamp(Math.min(w, h) / 250, 1.6, 3);
+
+  // --- heart targets (normalised units) ---
+  const heartX = (t: number) => 16 * Math.pow(Math.sin(t), 3);
+  const heartY = (t: number) =>
+    -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t));
+
+  // outline polygon → lets us scatter fill particles evenly *inside* the heart
+  const POLY = 220;
+  const poly: number[] = [];
+  for (let i = 0; i < POLY; i++) {
+    const t = (i / POLY) * TAU;
+    poly.push(heartX(t), heartY(t));
+  }
+  const inside = (x: number, y: number) => {
+    let c = false;
+    for (let i = 0, j = POLY - 1; i < POLY; j = i++) {
+      const xi = poly[i * 2];
+      const yi = poly[i * 2 + 1];
+      const xj = poly[j * 2];
+      const yj = poly[j * 2 + 1];
+      if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c;
+    }
+    return c;
+  };
+
+  const hx = new Float32Array(N);
+  const hy = new Float32Array(N);
+  const bucketEnd: number[] = [];
+  let idx = 0;
+  for (let b = 0; b < COLORS.length; b++) {
+    const count = b === COLORS.length - 1 ? N - idx : Math.round(N * SHARE[b]);
+    for (let n = 0; n < count && idx < N; n++, idx++) {
+      if (b < 2) {
+        // outline
+        const t = Math.random() * TAU;
+        const k = 1 + (Math.random() - 0.5) * 0.05;
+        hx[idx] = heartX(t) * k;
+        hy[idx] = heartY(t) * k;
+      } else {
+        // fill: rejection sampling, slightly biased towards the rim for a rich edge
+        let x = 0;
+        let y = 0;
+        for (let tries = 0; tries < 40; tries++) {
+          x = (Math.random() * 2 - 1) * 16;
+          y = -12.5 + Math.random() * 30;
+          if (inside(x, y)) break;
+        }
+        if (b < 4 && Math.random() < 0.5) {
+          const pull = 1 + Math.random() * 0.12;
+          x *= pull * 0.9;
+          y *= pull * 0.9;
+        }
+        hx[idx] = x;
+        hy[idx] = y;
+      }
+    }
+    bucketEnd.push(idx);
+  }
+
+  // --- text targets ---
+  const pts = sampleText(NAME, Math.round(w), Math.round(h), 2);
+  const tx = new Float32Array(N);
+  const ty = new Float32Array(N);
+  const nPts = pts.length / 2;
+  for (let i = 0; i < N; i++) {
+    if (nPts === 0) {
+      tx[i] = cx + hx[i] * unit;
+      ty[i] = cy + hy[i] * unit;
+    } else {
+      const j = Math.floor(Math.random() * nPts) * 2;
+      tx[i] = pts[j] + (Math.random() - 0.5) * 1.5;
+      ty[i] = pts[j + 1] + (Math.random() - 0.5) * 1.5;
+    }
+  }
+
+  // --- live particles, born on a ring around the stage ---
+  const px = new Float32Array(N);
+  const py = new Float32Array(N);
+  const sp = new Float32Array(N);
+  const ph = new Float32Array(N);
+  const far = Math.max(w, h) * 0.75;
+  for (let i = 0; i < N; i++) {
+    const a = Math.random() * TAU;
+    const r = far * (0.7 + Math.random() * 0.5);
+    px[i] = cx + Math.cos(a) * r;
+    py[i] = cy + Math.sin(a) * r;
+    sp[i] = 1.6 + Math.random() * 3.6;
+    ph[i] = Math.random() * TAU;
+  }
+
+  const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, unit * 22);
+  glow.addColorStop(0, "rgba(255,60,120,0.9)");
+  glow.addColorStop(1, "rgba(255,60,120,0)");
+
+  ctx.fillStyle = "#0c0514";
+  ctx.fillRect(0, 0, w, h);
+
+  return {
+    frame(t, dt) {
+      const mode = t % 10 < 5.4 ? 0 : 1; // heart ↔ name
+      const beat = Math.pow(Math.max(0, Math.sin(t * 5.4)), 8);
+      const U = unit * (1 + 0.055 * beat);
+
+      // translucent fade = soft motion trails
+      ctx.fillStyle = "rgba(12,5,20,0.3)";
+      ctx.fillRect(0, 0, w, h);
+      ctx.globalAlpha = (mode === 0 ? 0.05 : 0.025) + 0.05 * beat;
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, w, h);
+      ctx.globalAlpha = 1;
+
+      for (let i = 0; i < N; i++) {
+        const jx = Math.sin(t * 2.3 + ph[i]) * 0.9;
+        const jy = Math.cos(t * 2.1 + ph[i] * 1.3) * 0.9;
+        let x: number;
+        let y: number;
+        if (mode === 0) {
+          x = cx + hx[i] * U + jx;
+          y = cy + hy[i] * U + jy;
+        } else {
+          x = tx[i] + jx * 0.5;
+          y = ty[i] + jy * 0.5;
+        }
+        const k = 1 - Math.exp(-dt * sp[i]);
+        px[i] += (x - px[i]) * k;
+        py[i] += (y - py[i]) * k;
+      }
+
+      let start = 0;
+      for (let b = 0; b < COLORS.length; b++) {
+        const end = bucketEnd[b];
+        const size = b === 5 ? sz * 1.5 : sz;
+        ctx.fillStyle = COLORS[b];
+        ctx.beginPath();
+        for (let i = start; i < end; i++) ctx.rect(px[i], py[i], size, size);
+        ctx.fill();
+        start = end;
+      }
+    },
+  };
+};
+
+import { NAME } from "../config";
+import type { SceneFactory } from "./types";
+import { createFlowers } from "./flowers";
+import { createSunflower } from "./sunflower";
+import { createTree } from "./tree";
+import { createHeart } from "./heart";
+import { createMatrix } from "./matrix";
+import { createPetalRain } from "./ambient";
+
+export interface SceneDef {
+  id: string;
+  title: string;
+  file: string;
+  caption: string;
+  code: string;
+  factory: SceneFactory;
+  kind?: "letter";
+}
+
+export const SCENES: SceneDef[] = [
+  {
+    id: "bloom",
+    title: "Bouquet",
+    file: "bloom.js",
+    caption: `A bouquet that grew just for you, ${NAME}`,
+    factory: createFlowers,
+    code: `// bloom.js — flowers for ${NAME}
+const bouquet = [];
+
+for (let i = 0; i < 7; i++) {
+  bouquet.push({
+    stem: grow(i * 0.3),
+    petals: 9 - (i % 3),
+    color: pick(pink, rose, lilac),
+    bloom: easeOutBack,
+  });
+}
+
+function draw(t) {
+  sky.fill(dusk);
+  bouquet.forEach(f => f.bloom(t));
+}
+
+draw(now);`,
+  },
+  {
+    id: "golden",
+    title: "Golden spiral",
+    file: "golden.js",
+    caption: "Nature's favourite angle: 137.5°",
+    factory: createSunflower,
+    code: `// golden.js — nature's secret
+const GOLDEN = 137.508; // degrees
+
+for (let i = 0; i < 1300; i++) {
+  const angle = i * GOLDEN;
+  const r = Math.sqrt(i) * spread;
+
+  dot(
+    cx + r * Math.cos(angle),
+    cy + r * Math.sin(angle),
+    gold.mix(pink, i / 1300)
+  );
+}
+
+// tiny drift = living flower
+GOLDEN += 0.0005 * sin(time);`,
+  },
+  {
+    id: "tree",
+    title: "Code tree",
+    file: "tree.js",
+    caption: "A tree made of code, lit up for you",
+    factory: createTree,
+    code: `// tree.js
+const glyphs = "{ } < > / ; = 0 1";
+
+for (let row = 0; row < 30; row++) {
+  const half = tier(row) * spread;
+
+  for (let x = -half; x <= half; x++) {
+    plant(pickOne(glyphs), x, row, green);
+  }
+}
+
+lights.twinkle(60, [red, gold, ice]);
+star.shine({ on: "top" });
+snow.fall(95);
+
+wrap(gifts, "ribbon");`,
+  },
+  {
+    id: "heart",
+    title: "Heart",
+    file: "heart.js",
+    caption: `Made with ♥ for ${NAME}`,
+    factory: createHeart,
+    code: `// heart.js
+const heart = (t) => ({
+  x: 16 * Math.sin(t) ** 3,
+  y: 13 * Math.cos(t)
+   - 5 * Math.cos(2 * t)
+   - 2 * Math.cos(3 * t)
+   - Math.cos(4 * t),
+});
+
+const dust = particles(2000);
+
+dust.form(heart).beat();
+dust.morph("${NAME}");`,
+  },
+  {
+    id: "rain",
+    title: "Code rain",
+    file: "rain.js",
+    caption: `${NAME}.exe has entered the matrix`,
+    factory: createMatrix,
+    code: `// rain.js — wake up, ${NAME}...
+const glyphs = "01{}[]<>/;=+*#";
+
+columns.forEach((col) => {
+  col.speed = random(7, 24);
+  col.drop(glyphs, pink);
+});
+
+reveal("${NAME.toUpperCase()}", {
+  from: rain,
+  color: "#ff8cc6",
+});`,
+  },
+  {
+    id: "letter",
+    title: "For you",
+    file: "final.js",
+    caption: "The best part of this project is you",
+    factory: createPetalRain,
+    kind: "letter",
+    code: `// final.js
+const ${NAME.toLowerCase()} = {
+  smile: Infinity,
+  kindness: "100%",
+  bugs: 0,
+};
+
+if (${NAME.toLowerCase()}.exists) {
+  world.shine();
+}
+
+send(gift, ${NAME.toLowerCase()}); // ♥`,
+  },
+];
+
+import type { SceneFactory } from "./types";
+import { clamp } from "../lib/math";
+import { NAME } from "../config";
+
+const GLYPHS = "01{}[]()<>/;:=+-*&|#$%@!?~^abcdefghijklmnopqrstuvwxyz";
+const TRAILS = ["#ff5fa2", "#ff7ab8", "#b58bff", "#ff5fa2", "#8f7bff"];
+const BG = "10,6,18";
+const STEP = 1 / 30;
+
+const pick = () => GLYPHS[(Math.random() * GLYPHS.length) | 0];
+
+export const createMatrix: SceneFactory = (ctx, w, h) => {
+  // ---------- rain columns ----------
+  const fs = w < 520 ? 13 : 16;
+  const cols = Math.floor(w / fs);
+  const x0 = (w - cols * fs) / 2;
+  const drops = Array.from({ length: cols }, () => ({
+    row: -Math.random() * (h / fs),
+    acc: Math.random(),
+    speed: 7 + Math.random() * 17,
+    prev: "",
+    color: TRAILS[(Math.random() * TRAILS.length) | 0],
+  }));
+
+  // ---------- name mask (finer grid so the word stays readable) ----------
+  const cell = clamp(Math.round(w / 62), 6, 11);
+  const gc = Math.floor(w / cell);
+  const gr = Math.floor(h / cell);
+  const gx0 = (w - gc * cell) / 2;
+  const gy0 = (h - gr * cell) / 2;
+  const mask = document.createElement("canvas");
+  mask.width = Math.round(w);
+  mask.height = Math.round(h);
+  const mg = mask.getContext("2d", { willReadFrequently: true })!;
+  const font = (px: number) => `800 ${px}px "Inter", "Arial Black", sans-serif`;
+  const word = NAME.toUpperCase();
+  mg.font = font(100);
+  const base = mg.measureText(word).width || 400;
+  const px = Math.min((100 * w * 0.84) / base, h * 0.3);
+  mg.font = font(px);
+  mg.textAlign = "center";
+  mg.textBaseline = "middle";
+  mg.fillStyle = "#fff";
+  mg.fillText(word, w / 2, h / 2);
+  const data = mg.getImageData(0, 0, mask.width, mask.height).data;
+  const alphaAt = (x: number, y: number) => {
+    const xi = Math.min(mask.width - 1, Math.max(0, Math.round(x)));
+    const yi = Math.min(mask.height - 1, Math.max(0, Math.round(y)));
+    return data[(yi * mask.width + xi) * 4 + 3] > 120 ? 1 : 0;
+  };
+  const cells: number[] = [];
+  const inName = new Uint8Array(gc * gr);
+  for (let j = 0; j < gr; j++) {
+    for (let i = 0; i < gc; i++) {
+      const x = gx0 + i * cell;
+      const y = gy0 + j * cell;
+      const hits =
+        alphaAt(x + cell * 0.25, y + cell * 0.25) +
+        alphaAt(x + cell * 0.75, y + cell * 0.25) +
+        alphaAt(x + cell * 0.25, y + cell * 0.75) +
+        alphaAt(x + cell * 0.75, y + cell * 0.75);
+      if (hits >= 2) {
+        cells.push(x, y);
+        inName[j * gc + i] = 1;
+      }
+    }
+  }
+  const nCells = cells.length / 2;
+  /** true if a point lies on a letter – rain skips these so the word stays solid */
+  const blocked = (x: number, y: number) => {
+    const i = Math.floor((x - gx0) / cell);
+    const j = Math.floor((y - gy0) / cell);
+    return i >= 0 && j >= 0 && i < gc && j < gr && inName[j * gc + i] === 1;
+  };
+
+  ctx.fillStyle = `rgb(${BG})`;
+  ctx.fillRect(0, 0, w, h);
+  let acc = 0;
+  let clock = 0;
+
+  const stepOnce = () => {
+    clock += STEP;
+    ctx.fillStyle = `rgba(${BG},0.13)`;
+    ctx.fillRect(0, 0, w, h);
+
+    const ramp = clamp((clock - 1.2) / 4);
+
+    // rain
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.font = `600 ${fs}px "JetBrains Mono", ui-monospace, monospace`;
+    for (let i = 0; i < cols; i++) {
+      const d = drops[i];
+      d.acc += d.speed * STEP;
+      while (d.acc >= 1) {
+        d.acc -= 1;
+        const x = x0 + i * fs;
+        const hide = ramp > 0 && blocked(x + fs / 2, d.row * fs + fs / 2);
+        if (d.prev && d.row > 0 && !(ramp > 0 && blocked(x + fs / 2, (d.row - 1) * fs + fs / 2))) {
+          ctx.fillStyle = d.color;
+          ctx.fillText(d.prev, x, (d.row - 1) * fs);
+        }
+        if (d.row >= 0) {
+          d.prev = pick();
+          if (!hide) {
+            ctx.fillStyle = "#fff0f8";
+            ctx.fillText(d.prev, x, d.row * fs);
+          }
+        }
+        d.row += 1;
+        if (d.row * fs > h && Math.random() > 0.96) {
+          d.row = -Math.random() * 14;
+          d.prev = "";
+          d.speed = 7 + Math.random() * 17;
+        }
+      }
+    }
+
+    // the name materialises out of the code – glowing pink blocks with white glyphs
+    if (ramp > 0 && nCells > 0) {
+      const n = Math.ceil(nCells * 0.3 * ramp);
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = `700 ${(cell * 1.45).toFixed(1)}px "JetBrains Mono", ui-monospace, monospace`;
+      for (let k = 0; k < n; k++) {
+        const j = ((Math.random() * nCells) | 0) * 2;
+        const x = cells[j];
+        const y = cells[j + 1];
+        ctx.fillStyle = `rgb(${BG})`;
+        ctx.fillRect(x, y, cell, cell);
+        ctx.fillStyle = "rgba(255,70,150,0.32)";
+        ctx.fillRect(x, y, cell, cell);
+        ctx.fillStyle = Math.random() < 0.7 ? "#ffffff" : "#ffc2e2";
+        ctx.fillText(pick(), x + cell / 2, y + cell / 2 + 0.5);
+      }
+    }
+  };
+
+  return {
+    frame(_t, dt) {
+      acc += dt;
+      let guard = 0;
+      while (acc >= STEP && guard++ < 3) {
+        acc -= STEP;
+        stepOnce();
+      }
+      if (guard >= 3) acc = 0;
+    },
+  };
+};
+
+import type { SceneFactory } from "./types";
+import { GOLDEN_ANGLE, TAU, clamp, mulberry32 } from "../lib/math";
+import { blobSprite } from "../lib/sprites";
+import { drawStars, makeStars } from "../lib/stars";
+
+const BANDS = 26;
+
+export const createSunflower: SceneFactory = (ctx, w, h) => {
+  const rnd = mulberry32(5);
+  const s = Math.min(w, h);
+  const cx = w / 2;
+  const cy = h / 2;
+  const N = w * h > 420000 ? 1500 : 1100;
+  const maxR = s * 0.4;
+  const spread = maxR / Math.sqrt(N);
+  const sizeK = Math.max(0.65, s / 620);
+
+  // precomputed per-dot constants
+  const rad = new Float32Array(N);
+  const dot = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    rad[i] = spread * Math.sqrt(i);
+    dot[i] = (1.3 + 3.3 * Math.pow(i / N, 0.9)) * sizeK;
+  }
+
+  // gold → orange → pink → violet bands (one fill() per band)
+  const colors: string[] = [];
+  for (let b = 0; b < BANDS; b++) {
+    const f = b / (BANDS - 1);
+    const hue = (50 - f * 85 + 360) % 360;
+    colors.push(`hsl(${hue.toFixed(0)} 96% ${(58 + f * 10).toFixed(0)}%)`);
+  }
+
+  const bg = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.75);
+  bg.addColorStop(0, "#2b0f3f");
+  bg.addColorStop(1, "#0a0514");
+  const glow = blobSprite("255,170,90", 128);
+  const halo = blobSprite("255,90,160", 128);
+
+  const stars = makeStars(60, w, h, rnd);
+  const ring = Array.from({ length: 56 }, (_, i) => ({
+    a: (i / 56) * TAU,
+    ph: rnd() * TAU,
+    r: 0.8 + rnd() * 1.6,
+  }));
+
+  return {
+    frame(t) {
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+      drawStars(ctx, stars, t, 0.7);
+
+      // breathing glow
+      const pulse = 0.85 + 0.15 * Math.sin(t * 1.6);
+      ctx.globalAlpha = 0.55 * pulse;
+      const hs = maxR * 3.3;
+      ctx.drawImage(halo, cx - hs / 2, cy - hs / 2, hs, hs);
+      ctx.globalAlpha = 0.7 * pulse;
+      const gs = maxR * 1.2;
+      ctx.drawImage(glow, cx - gs / 2, cy - gs / 2, gs, gs);
+      ctx.globalAlpha = 1;
+
+      // dots appear from the centre outwards
+      const shown = Math.min(N, Math.floor(Math.pow(clamp(t / 3.8), 1.15) * N));
+      const spin = t * 0.1;
+      // tiny angle drift → the spiral arms slowly morph (very hypnotic)
+      const step = GOLDEN_ANGLE + 0.00055 * Math.sin(t * 0.32);
+
+      const perBand = N / BANDS;
+      for (let b = 0; b < BANDS; b++) {
+        const from = Math.floor(b * perBand);
+        const to = Math.min(shown, Math.floor((b + 1) * perBand));
+        if (to <= from) break;
+        ctx.beginPath();
+        for (let i = from; i < to; i++) {
+          const a = i * step + spin;
+          const wob = 1 + 0.16 * Math.sin(t * 2.2 - i * 0.012);
+          const r = dot[i] * wob;
+          const x = cx + Math.cos(a) * rad[i];
+          const y = cy + Math.sin(a) * rad[i];
+          ctx.moveTo(x + r, y);
+          ctx.arc(x, y, r, 0, TAU);
+        }
+        ctx.fillStyle = colors[b];
+        ctx.fill();
+      }
+
+      // sparkle ring
+      const ra = clamp((t - 2.5) / 1.5);
+      if (ra > 0) {
+        ctx.fillStyle = "#ffe9f4";
+        const rr = maxR * 1.2;
+        for (const p of ring) {
+          const a = p.a - t * 0.18;
+          ctx.globalAlpha = ra * (0.25 + 0.75 * (0.5 + 0.5 * Math.sin(t * 2.4 + p.ph)));
+          ctx.beginPath();
+          ctx.arc(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr, p.r * sizeK, 0, TAU);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+    },
+  };
+};
+
+import type { SceneFactory } from "./types";
+import { TAU, clamp, easeOutBack, mulberry32 } from "../lib/math";
+import { glowSprite } from "../lib/sprites";
+import { drawStars, makeStars } from "../lib/stars";
+
+const GLYPHS = "01{}[]()<>/;=+*&|#$%";
+const LIGHT_COLORS = ["255,77,109", "255,209,102", "94,225,255", "255,143,208", "255,255,255"];
+
+export const createTree: SceneFactory = (ctx, w, h, dpr) => {
+  const rnd = mulberry32(2024);
+  const cx = w / 2;
+
+  // ---------- geometry ----------
+  const treeH = Math.min(h * 0.72, w * 1.3);
+  const fs = Math.max(8.5, Math.min(20, treeH / 29));
+  const lineH = fs * 1.02;
+  const rows = Math.floor(treeH / lineH);
+  const charW = fs * 0.64;
+  const trunkRows = 3;
+  const total = (rows + trunkRows) * lineH;
+  const topY = Math.max(fs * 3.6, (h - total) / 2 - h * 0.01);
+  const groundY = topY + total + fs * 0.5;
+  const maxHalf = Math.min(treeH * 0.44, w * 0.44);
+  const tiers = 4;
+
+  const hwFrac = (f: number) => {
+    const tf = Math.min(tiers - 1e-6, f * tiers);
+    const k = Math.floor(tf);
+    const l = tf - k;
+    const wBot = (k + 1) / tiers;
+    const wTop = k === 0 ? 0 : (k / tiers) * 0.66;
+    return wTop + (wBot - wTop) * l;
+  };
+  // snowy mound height at x
+  const mound = (x: number) => {
+    const d = (x - cx) / (w / 2);
+    return groundY + 0.2 * fs - 0.9 * fs * (1 - d * d);
+  };
+
+  // ---------- static layers (painted once) ----------
+  const mk = () => {
+    const c = document.createElement("canvas");
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    const g = c.getContext("2d")!;
+    g.scale(dpr, dpr);
+    return { c, g };
+  };
+  const { c: bgLayer, g: bg } = mk();
+  const { c: treeLayer, g: tg } = mk();
+
+  // sky
+  const sky = bg.createLinearGradient(0, 0, 0, h);
+  sky.addColorStop(0, "#040816");
+  sky.addColorStop(0.6, "#0b1d38");
+  sky.addColorStop(1, "#1a3a56");
+  bg.fillStyle = sky;
+  bg.fillRect(0, 0, w, h);
+  // moon
+  const mx = w * 0.82;
+  const my = Math.max(fs * 3, h * 0.15);
+  const mr = Math.min(w, h) * 0.045;
+  const moonGlow = bg.createRadialGradient(mx, my, 0, mx, my, mr * 5);
+  moonGlow.addColorStop(0, "rgba(255,244,214,0.35)");
+  moonGlow.addColorStop(1, "rgba(255,244,214,0)");
+  bg.fillStyle = moonGlow;
+  bg.fillRect(mx - mr * 5, my - mr * 5, mr * 10, mr * 10);
+  bg.fillStyle = "#fff6dc";
+  bg.beginPath();
+  bg.arc(mx, my, mr, 0, TAU);
+  bg.fill();
+  // far hills
+  bg.fillStyle = "#16304d";
+  bg.beginPath();
+  bg.moveTo(0, h);
+  bg.lineTo(0, groundY - h * 0.1);
+  bg.quadraticCurveTo(w * 0.22, groundY - h * 0.2, w * 0.48, groundY - h * 0.08);
+  bg.quadraticCurveTo(w * 0.78, groundY + h * 0.02, w, groundY - h * 0.12);
+  bg.lineTo(w, h);
+  bg.closePath();
+  bg.fill();
+  // snow ground
+  const snow = bg.createLinearGradient(0, groundY - fs * 2, 0, h);
+  snow.addColorStop(0, "#f2f8ff");
+  snow.addColorStop(1, "#9db9dc");
+  bg.fillStyle = snow;
+  bg.beginPath();
+  bg.moveTo(0, h);
+  bg.lineTo(0, groundY + 0.2 * fs);
+  bg.quadraticCurveTo(cx, groundY - 1.6 * fs, w, groundY + 0.2 * fs);
+  bg.lineTo(w, h);
+  bg.closePath();
+  bg.fill();
+
+  // ---------- the tree itself, made of code glyphs ----------
+  interface Glyph {
+    x: number;
+    y: number;
+    row: number;
+  }
+  const glyphs: Glyph[] = [];
+  tg.font = `700 ${fs}px "JetBrains Mono", ui-monospace, monospace`;
+  tg.textAlign = "center";
+  tg.textBaseline = "middle";
+  for (let r = 0; r < rows; r++) {
+    const f = r / (rows - 1);
+    const hw = maxHalf * hwFrac(f);
+    const n = Math.round(hw / charW);
+    const y = topY + r * lineH + lineH / 2;
+    for (let j = -n; j <= n; j++) {
+      const x = cx + j * charW;
+      const light = 0.3 + rnd() * 0.7;
+      const hue = 135 + rnd() * 25;
+      tg.fillStyle = `hsl(${hue.toFixed(0)} ${(55 + light * 25).toFixed(0)}% ${(20 + light * 42).toFixed(0)}%)`;
+      tg.fillText(GLYPHS[Math.floor(rnd() * GLYPHS.length)], x, y);
+      glyphs.push({ x, y, row: r });
+    }
+  }
+  // trunk
+  tg.fillStyle = "#8b5a2b";
+  for (let r = 0; r < trunkRows; r++) {
+    const y = topY + (rows + r) * lineH + lineH / 2;
+    for (let j = -1; j <= 1; j++) tg.fillText(r % 2 ? "|" : "#", cx + j * charW, y);
+  }
+  // dotted golden garlands
+  tg.save();
+  tg.setLineDash([1.5, 5]);
+  tg.lineCap = "round";
+  tg.lineWidth = Math.max(1.6, fs * 0.16);
+  tg.strokeStyle = "rgba(255,214,120,0.7)";
+  for (let k = 0; k < tiers; k++) {
+    const f = (k + 0.62) / tiers;
+    const y = topY + f * rows * lineH;
+    const hw = maxHalf * hwFrac(f) * 0.94;
+    if (hw < charW * 2) continue;
+    tg.beginPath();
+    tg.moveTo(cx - hw, y);
+    tg.quadraticCurveTo(cx, y + fs * 2.4, cx + hw, y);
+    tg.stroke();
+  }
+  tg.restore();
+  // presents
+  const gift = (x: number, size: number, c: string, rib: string) => {
+    const y = mound(x) + size * 0.25;
+    tg.fillStyle = c;
+    tg.fillRect(x - size / 2, y - size, size, size);
+    tg.fillStyle = "rgba(255,255,255,0.12)";
+    tg.fillRect(x - size / 2, y - size, size * 0.28, size);
+    tg.fillStyle = rib;
+    tg.fillRect(x - size * 0.08, y - size, size * 0.16, size);
+    tg.fillRect(x - size / 2, y - size * 0.58, size, size * 0.16);
+    tg.beginPath();
+    tg.ellipse(x - size * 0.16, y - size - size * 0.1, size * 0.17, size * 0.1, -0.4, 0, TAU);
+    tg.ellipse(x + size * 0.16, y - size - size * 0.1, size * 0.17, size * 0.1, 0.4, 0, TAU);
+    tg.fill();
+  };
+  gift(cx - maxHalf * 0.62, fs * 3.2, "#c81e4a", "#ffd166");
+  gift(cx + maxHalf * 0.55, fs * 2.5, "#2563eb", "#ffe3f1");
+  gift(cx + maxHalf * 0.82, fs * 1.8, "#9333ea", "#ffd166");
+
+  // ---------- dynamic bits ----------
+  const glows = LIGHT_COLORS.map((c) => glowSprite(c, 64));
+  const candidates = glyphs.filter((g) => g.row > 2 && g.row < rows - 1);
+  const lightCount = Math.min(candidates.length, Math.round(rows * 1.7));
+  const lights: { x: number; y: number; c: number; ph: number; sp: number }[] = [];
+  for (let i = 0; i < lightCount; i++) {
+    const g = candidates.splice(Math.floor(rnd() * candidates.length), 1)[0];
+    lights.push({ x: g.x, y: g.y, c: i % LIGHT_COLORS.length, ph: rnd() * TAU, sp: 1.6 + rnd() * 2.6 });
+  }
+  const starGlow = glowSprite("255,209,102", 128);
+  const stars = makeStars(80, w, h * 0.55, rnd);
+  const flakes = Array.from({ length: 95 }, () => ({
+    x: rnd() * w,
+    y: rnd() * h,
+    r: 0.8 + rnd() * 1.8,
+    vy: 18 + rnd() * 38,
+    ph: rnd() * TAU,
+  }));
+
+  const starY = topY - fs * 1.2;
+  const starR = fs * 1.7;
+  const cw = treeLayer.width;
+
+  return {
+    frame(t, dt) {
+      ctx.drawImage(bgLayer, 0, 0, w, h);
+      drawStars(ctx, stars, t, 0.9);
+
+      // the tree "types itself" from top to bottom
+      const p = 1 - Math.pow(1 - clamp(t / 4.2), 2.2);
+      const y0 = starY - fs * 2;
+      const y1 = groundY + fs * 3;
+      const revealY = y0 + (y1 - y0) * p;
+      const rh = clamp(revealY, 0, h);
+      if (rh > 0) ctx.drawImage(treeLayer, 0, 0, cw, rh * dpr, 0, 0, w, rh);
+      if (p < 0.999) {
+        ctx.fillStyle = "rgba(150,255,200,0.85)";
+        ctx.fillRect(cx - maxHalf * 1.15, revealY, maxHalf * 2.3, 1.5);
+        ctx.fillStyle = "rgba(150,255,200,0.12)";
+        ctx.fillRect(cx - maxHalf * 1.15, revealY - 12, maxHalf * 2.3, 12);
+      }
+
+      // twinkling lights
+      for (let i = 0; i < lights.length; i++) {
+        const L = lights[i];
+        if (L.y > revealY - 4) continue;
+        const appear = clamp((revealY - L.y) / (fs * 6));
+        const tw = 0.5 + 0.5 * Math.sin(t * L.sp + L.ph);
+        const size = fs * (2.2 + 1.3 * tw);
+        ctx.globalAlpha = appear * (0.3 + 0.7 * tw);
+        ctx.drawImage(glows[L.c], L.x - size / 2, L.y - size / 2, size, size);
+      }
+      ctx.globalAlpha = 1;
+
+      // star on top
+      const sa = clamp((t - 3.4) / 1.1);
+      if (sa > 0) {
+        const sc = easeOutBack(sa);
+        const pulse = 0.8 + 0.2 * Math.sin(t * 2.4);
+        const gs = fs * 11 * sc;
+        ctx.globalAlpha = 0.75 * pulse * sa;
+        ctx.drawImage(starGlow, cx - gs / 2, starY - gs / 2, gs, gs);
+        ctx.globalAlpha = 1;
+        ctx.save();
+        ctx.translate(cx, starY);
+        ctx.rotate(Math.sin(t * 0.9) * 0.1);
+        ctx.beginPath();
+        for (let i = 0; i < 10; i++) {
+          const a = -Math.PI / 2 + (i * Math.PI) / 5;
+          const r = (i % 2 === 0 ? starR : starR * 0.45) * sc;
+          const x = Math.cos(a) * r;
+          const y = Math.sin(a) * r;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = "#ffd166";
+        ctx.fill();
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = "#fff3b0";
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // snow (one path, one fill)
+      ctx.fillStyle = "rgba(255,255,255,0.85)";
+      ctx.beginPath();
+      for (let i = 0; i < flakes.length; i++) {
+        const f = flakes[i];
+        f.y += f.vy * dt;
+        if (f.y > h + 4) {
+          f.y = -4;
+          f.x = rnd() * w;
+        }
+        const x = f.x + Math.sin(t * 0.8 + f.ph) * 12;
+        ctx.moveTo(x + f.r, f.y);
+        ctx.arc(x, f.y, f.r, 0, TAU);
+      }
+      ctx.fill();
+    },
+  };
+};
+
+export interface SceneInstance {
+  /** t = seconds since the scene started, dt = seconds since last frame (clamped) */
+  frame(t: number, dt: number): void;
+}
+
+export type SceneFactory = (
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  dpr: number,
+) => SceneInstance;
+
+import { clsx, type ClassValue } from "clsx";
+import { twMerge } from "tailwind-merge";
+
+export function cn(...inputs: ClassValue[]) {
+  return twMerge(clsx(inputs));
+}
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import Intro from "./components/Intro";
+import SceneView from "./components/SceneView";
+import { SCENES } from "./scenes";
+import { NAME } from "./config";
+import { startMusic, stopMusic } from "./lib/audio";
+import { cn } from "./utils/cn";
+
+type Phase = "loading" | "intro" | "leaving" | "app";
+
+export default function App() {
+  const [phase, setPhase] = useState<Phase>("loading");
+  const [index, setIndex] = useState(0);
+  const [showCode, setShowCode] = useState(true);
+  const [music, setMusic] = useState(false);
+  const touch = useRef<{ x: number; y: number } | null>(null);
+
+  // make sure the fonts used on <canvas> are ready before anything draws
+  useEffect(() => {
+    let alive = true;
+    const finish = () => alive && setPhase("intro");
+    const fonts = document.fonts;
+    if (!fonts || !fonts.load) {
+      finish();
+      return;
+    }
+    Promise.race([
+      Promise.all([
+        fonts.load('700 40px "Dancing Script"'),
+        fonts.load('700 16px "JetBrains Mono"'),
+        fonts.load('800 40px "Inter"'),
+        fonts.load('500 20px "Caveat"'),
+      ]),
+      new Promise((r) => window.setTimeout(r, 2200)),
+    ])
+      .catch(() => undefined)
+      .then(finish);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const go = useCallback((i: number) => {
+    setIndex(Math.max(0, Math.min(SCENES.length - 1, i)));
+  }, []);
+
+  const last = index === SCENES.length - 1;
+  const next = useCallback(() => {
+    setIndex((i) => (i >= SCENES.length - 1 ? 0 : i + 1));
+  }, []);
+
+  useEffect(() => {
+    if (phase !== "app") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") next();
+      else if (e.key === "ArrowLeft") go(index - 1);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [phase, index, go, next]);
+
+  const open = () => {
+    startMusic();
+    setMusic(true);
+    setPhase("leaving");
+    window.setTimeout(() => setPhase("app"), 520);
+  };
+
+  const toggleMusic = () => {
+    if (music) stopMusic();
+    else startMusic();
+    setMusic(!music);
+  };
+
+  const scene = SCENES[index];
+
+  return (
+    <div className="fixed inset-0 flex flex-col overflow-hidden bg-[#0a0612] text-white">
+      {phase === "loading" && (
+        <div className="flex flex-1 items-center justify-center text-3xl">
+          <span className="animate-heartbeat">💝</span>
+        </div>
+      )}
+
+      {(phase === "intro" || phase === "leaving") && (
+        <Intro onOpen={open} leaving={phase === "leaving"} />
+      )}
+
+      {phase === "app" && (
+        <>
+          <header className="animate-fade-in flex h-12 shrink-0 items-center justify-between px-4 sm:px-6">
+            <div className="font-mono text-xs text-white/60 sm:text-sm">
+              <span className="text-pink-400">const</span> gift ={" "}
+              <span className="text-emerald-300">"{NAME}"</span>
+              <span className="text-white/40">;</span>{" "}
+              <span className="animate-heartbeat inline-block text-pink-400">♥</span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                aria-label="Show or hide code"
+                onClick={() => setShowCode((v) => !v)}
+                className={cn(
+                  "h-9 rounded-full border px-3.5 font-mono text-xs transition-colors",
+                  showCode
+                    ? "border-pink-400/50 bg-pink-500/15 text-pink-200"
+                    : "border-white/15 text-white/60 hover:text-white",
+                )}
+              >
+                {"</>"}
+              </button>
+              <button
+                aria-label={music ? "Mute music" : "Play music"}
+                onClick={toggleMusic}
+                className={cn(
+                  "flex h-9 w-9 items-center justify-center rounded-full border transition-colors",
+                  music
+                    ? "border-pink-400/50 bg-pink-500/15 text-pink-200"
+                    : "border-white/15 text-white/60 hover:text-white",
+                )}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  className="h-4 w-4"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M11 5 6 9H3v6h3l5 4V5z" />
+                  {music ? (
+                    <>
+                      <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+                      <path d="M18.5 5.5a9 9 0 0 1 0 13" />
+                    </>
+                  ) : (
+                    <>
+                      <path d="m16 9 5 6" />
+                      <path d="m21 9-5 6" />
+                    </>
+                  )}
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <main
+            className="min-h-0 flex-1"
+            onTouchStart={(e) => {
+              const p = e.touches[0];
+              touch.current = { x: p.clientX, y: p.clientY };
+            }}
+            onTouchEnd={(e) => {
+              const s = touch.current;
+              touch.current = null;
+              if (!s) return;
+              const p = e.changedTouches[0];
+              const dx = p.clientX - s.x;
+              const dy = p.clientY - s.y;
+              if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+                if (dx < 0) go(index + 1);
+                else go(index - 1);
+              }
+            }}
+          >
+            <SceneView
+              key={scene.id}
+              scene={scene}
+              index={index}
+              total={SCENES.length}
+              showCode={showCode}
+            />
+          </main>
+
+          <nav className="animate-fade-in flex h-16 shrink-0 items-center justify-between gap-3 px-4 pb-[max(0.4rem,env(safe-area-inset-bottom))] sm:px-6">
+            <button
+              onClick={() => go(index - 1)}
+              disabled={index === 0}
+              className="flex h-10 items-center gap-1.5 rounded-full border border-white/15 px-4 text-sm text-white/80 transition-opacity hover:bg-white/5 disabled:pointer-events-none disabled:opacity-25"
+            >
+              <span aria-hidden>←</span>
+              <span className="hidden sm:inline">Back</span>
+            </button>
+
+            <div className="flex items-center">
+              {SCENES.map((s, i) => (
+                <button
+                  key={s.id}
+                  aria-label={s.title}
+                  onClick={() => go(i)}
+                  className="flex h-8 items-center px-1"
+                >
+                  <span
+                    className={cn(
+                      "block h-2 rounded-full transition-all duration-300",
+                      i === index
+                        ? "w-7 bg-gradient-to-r from-pink-400 to-violet-400"
+                        : "w-2 bg-white/25",
+                    )}
+                  />
+                </button>
+              ))}
+            </div>
+
+            <button
+              onClick={next}
+              className="flex h-10 items-center gap-1.5 rounded-full bg-gradient-to-r from-pink-500 to-violet-500 px-5 text-sm font-semibold shadow-lg shadow-pink-500/25 transition-transform active:scale-95"
+            >
+              <span>{last ? "Replay" : "Next"}</span>
+              <span aria-hidden className={last ? "" : "animate-nudge"}>
+                {last ? "↺" : "→"}
+              </span>
+            </button>
+          </nav>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ✏️  EDIT THIS FILE to personalise the gift.
+
+/** Her name – shown everywhere (and drawn by the particles / matrix rain). */
+export const NAME = "Tselmeg";
+
+/** Who is sending the gift – shown at the end of the letter. */
+export const FROM = "Your classmate";
+
+/** The final letter. Add / remove / change lines as you like. */
+export const LETTER: string[] = [
+  "I wanted to give you something different — so instead of wrapping a gift in paper, I wrapped it in code.",
+  "Every flower, every light and every heart you just saw was typed line by line, only for you.",
+  `Your name, ${NAME}, means a clear, cloudless sky — and that's exactly how it feels when you're around: bright, calm and kind.`,
+  "Thank you for being you. Keep smiling — it's the best feature in the whole project. ✨",
+];
+
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-script: "Dancing Script", "Brush Script MT", cursive;
+  --font-hand: "Caveat", "Segoe Script", "Bradley Hand", cursive;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #0a0612;
+  color: #fff;
+  font-family: var(--font-sans);
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+button {
+  font-family: inherit;
+  cursor: pointer;
+}
+
+canvas {
+  display: block;
+}
+
+/* ---------- animations (transform / opacity only = cheap) ---------- */
+@keyframes fade-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes fade-out {
+  to {
+    opacity: 0;
+    transform: scale(1.03);
+  }
+}
+@keyframes caret-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+@keyframes pulse-glow {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(255, 111, 174, 0.55);
+  }
+  50% {
+    transform: scale(1.045);
+    box-shadow: 0 0 0 16px rgba(255, 111, 174, 0);
+  }
+}
+@keyframes heartbeat {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  15% {
+    transform: scale(1.22);
+  }
+  30% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.14);
+  }
+}
+@keyframes nudge {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  50% {
+    transform: translateX(4px);
+  }
+}
+
+.animate-fade-up {
+  animation: fade-up 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+.animate-fade-in {
+  animation: fade-in 0.6s ease both;
+}
+.animate-fade-out {
+  animation: fade-out 0.55s ease forwards;
+}
+.animate-pulse-glow {
+  animation: pulse-glow 2.2s ease-in-out infinite;
+}
+.animate-heartbeat {
+  animation: heartbeat 1.4s ease-in-out infinite;
+}
+.animate-nudge {
+  animation: nudge 1.2s ease-in-out infinite;
+}
+
+/* ---------- code window ---------- */
+.caret {
+  display: inline-block;
+  width: 0.55em;
+  height: 1.15em;
+  margin-left: 2px;
+  background: #ff8cc6;
+  vertical-align: text-bottom;
+  animation: caret-blink 1s steps(1) infinite;
+}
+.code-pre {
+  counter-reset: ln;
+  white-space: pre;
+  tab-size: 2;
+}
+.code-line {
+  display: block;
+  position: relative;
+  min-height: 1.65em;
+  padding-left: 2.6em;
+}
+.code-line::before {
+  counter-increment: ln;
+  content: counter(ln);
+  position: absolute;
+  left: 0;
+  width: 1.7em;
+  text-align: right;
+  color: rgba(255, 255, 255, 0.2);
+}
+.tk-c {
+  color: #7d6f9c;
+  font-style: italic;
+}
+.tk-s {
+  color: #8df0c2;
+}
+.tk-n {
+  color: #ffb86b;
+}
+.tk-k {
+  color: #ff79b8;
+}
+.tk-f {
+  color: #7cc4ff;
+}
+.tk-t {
+  color: #ffd98a;
+}
+.tk-v {
+  color: #d4c4ff;
+}
+.tk-p {
+  color: #a79bc6;
+}
+
+.thin-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+.thin-scroll {
+  scrollbar-width: none;
+}
+
+.text-glow {
+  text-shadow: 0 0 18px rgba(255, 140, 198, 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse-glow,
+  .animate-heartbeat,
+  .animate-nudge {
+    animation: none;
+  }
+}
